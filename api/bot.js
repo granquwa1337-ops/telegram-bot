@@ -360,6 +360,205 @@ module.exports = async (req, res) => {
           ].join("\n")
         : "Нет операции для отмены или она уже отменена.";
 
+
+    } else if (text === "/audit") {
+
+      const rows = await sql`
+        SELECT amount, kind
+        FROM transactions
+        WHERE undone_by IS NULL
+      `;
+
+      let income = 0;
+      let expenses = 0;
+      let reserve = 0;
+      let cls = 0;
+      let debt = 0;
+      let balance = 0;
+
+      for (const row of rows) {
+        const a = Math.round(Number(row.amount) * 100);
+        balance += a;
+
+        if (row.kind === "normal") {
+          if (a > 0) income += a;
+          else expenses -= a;
+        }
+
+        if (row.kind === "debt") {
+          debt -= a;
+          expenses -= a;
+        }
+
+        if (row.kind === "reserve") reserve -= a;
+        if (row.kind === "cls") cls -= a;
+      }
+
+      const r = await getReport("all");
+      const f = await getFunds();
+      const cents = n => Math.round(Number(n) * 100);
+
+      const valid =
+        income === cents(r.income) &&
+        expenses === cents(r.expenses) &&
+        balance === cents(r.balance) &&
+        reserve === cents(r.reserve) &&
+        cls === cents(r.cls) &&
+        balance === income - expenses - reserve - cls &&
+        cents(f.debt) === INITIAL_DEBT * 100 - debt &&
+        cents(f.reserve) === INITIAL_RESERVE * 100 + reserve &&
+        cents(f.cls) === INITIAL_CLS * 100 + cls &&
+        f.debt >= 0 &&
+        f.reserve >= 0 &&
+        f.cls >= 0;
+
+      reply = [
+        "🔍 ФИНАНСОВЫЙ АУДИТ",
+        "",
+        `Проверено операций: ${rows.length}`,
+        `Доходы: ${money(income / 100)}`,
+        `Расходы: ${money(expenses / 100)}`,
+        `Баланс: ${money(balance / 100)}`,
+        "",
+        valid
+          ? "✅ Расчёты совпадают"
+          : "⚠️ Обнаружено расхождение"
+      ].join("\n");
+
+    } else if (
+      /^\/export(?:\s+\d{1,6})?$/.test(text)
+    ) {
+
+      const page = Math.max(
+        1, Number(text.split(/\s+/)[1] || 1)
+      );
+
+      const rows = await sql`
+        SELECT id, amount, category, kind, created_at
+        FROM transactions
+        WHERE undone_by IS NULL
+        ORDER BY id ASC
+        LIMIT 10 OFFSET ${(page - 1) * 10}
+      `;
+
+      const count = await sql`
+        SELECT COUNT(*) AS total
+        FROM transactions
+        WHERE undone_by IS NULL
+      `;
+
+      const pages = Math.max(
+        1, Math.ceil(Number(count[0].total) / 10)
+      );
+
+      const f = await getFunds();
+
+      reply = [
+        "📤 MYMONEY — ЭКСПОРТ",
+        `Страница ${page} из ${pages}`,
+        "",
+        ...rows.map(r =>
+          [
+            r.id,
+            new Date(r.created_at).toLocaleDateString(
+              "ru-RU", {timeZone: "Europe/Moscow"}
+            ),
+            r.amount,
+            r.kind,
+            r.category
+          ].join(" | ")
+        ),
+        "",
+        `Долг: ${money(f.debt)}`,
+        `Резерв: ${money(f.reserve)}`,
+        `CLS: ${money(f.cls)}`,
+        `Цель: ${money(f.goal)}`,
+        "",
+        page < pages
+          ? `Далее: /export ${page + 1}`
+          : "Конец выгрузки"
+      ].join("\n");
+
+    } else if (text === "/budget") {
+
+      const target = 150000;
+      const apartment = 20000;
+      const family = 15000;
+      const shop = 22500;
+      const fixed = apartment + family + shop;
+      const r = await getReport("month");
+
+      reply = [
+        "📋 БЮДЖЕТ МЕСЯЦА",
+        "",
+        `План дохода: ${money(target)}`,
+        `Фактический доход: ${money(r.income)}`,
+        `Выполнение: ${(Number(r.income) / target * 100).toFixed(1)}%`,
+        "",
+        `Квартира: ${money(apartment)}`,
+        `Семья: ${money(family)}`,
+        `Барбершоп: ${money(shop)}`,
+        `Обязательные расходы: ${money(fixed)}`,
+        "",
+        `Плановый остаток: ${money(target - fixed)}`,
+        `Фактические расходы: ${money(r.expenses)}`,
+        `Движение свободных денег: ${money(r.balance)}`,
+        "",
+        "Плановый остаток без еды и транспорта."
+      ].join("\n");
+
+    } else if (text === "/plan") {
+
+      reply = [
+        "🧠 РАСПРЕДЕЛЕНИЕ ДЕНЕГ",
+        "",
+        "Укажи свободную сумму после обязательных расходов.",
+        "",
+        "Пример: /plan 10000"
+      ].join("\n");
+
+    } else if (/^\/plan\s+\d{1,10}$/.test(text)) {
+
+      const available = Number(text.split(/\s+/)[1]);
+      const f = await getFunds();
+
+      const debt = Math.min(
+        f.debt, Math.floor(available * 0.5)
+      );
+
+      const reserve = Math.floor(available * 0.3);
+      const cls = available - debt - reserve;
+
+      reply = [
+        "🧠 ПЛАН РАСПРЕДЕЛЕНИЯ",
+        "",
+        `Свободная сумма: ${money(available)}`,
+        `💳 На долг: ${money(debt)}`,
+        `🛡 В резерв: ${money(reserve)}`,
+        `🚘 На CLS: ${money(cls)}`,
+        "",
+        "Это рекомендация, операции не записаны."
+      ].join("\n");
+
+    } else if (text === "/forecast") {
+
+      const f = await getFunds();
+      const remaining = Math.max(0, f.goal - f.cls);
+
+      reply = [
+        "🚘 ПРОГНОЗ НАКОПЛЕНИЙ",
+        "",
+        `Цель: ${money(f.goal)}`,
+        `Накоплено: ${money(f.cls)}`,
+        `Осталось: ${money(remaining)}`,
+        "",
+        ...[30000, 50000, 70000, 100000].map(n =>
+          `${money(n)}/мес. — ${Math.ceil(remaining / n)} мес.`
+        ),
+        "",
+        "Без учёта изменения цены автомобиля."
+      ].join("\n");
+
     } else if (text === "/report") {
 
       const f = await getFunds();
